@@ -12,7 +12,7 @@
 ## Table of Contents  
 
 - [Project Background](#project-background)  
-- [Executive Summary](#executive-summary)  
+- [Executive Summary](#executive-summary)   
 - [Dataset Schema](#dataset-schema)  
 - [Insights Deep-Dive](#insights-deep-dive)  
   - [Sales Trends and Growth Rates](#1-sales-trends-and-growth-rates)  
