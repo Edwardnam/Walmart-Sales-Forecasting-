@@ -1,0 +1,6 @@
+holiday_name,store_weeks,avg_sales_m,lift_vs_non_holiday_pct
+thanksgiving,90,1.471,41.3
+super_bowl,135,1.079,3.64
+labor_day,135,1.042,0.11
+none,5985,1.041,0.0
+christmas,90,0.961,-7.72
