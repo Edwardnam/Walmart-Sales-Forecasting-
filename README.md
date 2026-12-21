@@ -1,240 +1,173 @@
-# Walmart Sales Forecasting Report  
+# Walmart Weekly Sales: KPI Analysis and Store-Level Forecasting
 
-**Tools Used:** Excel · SQL (BigQuery) · Python (Pandas, Matplotlib, Seaborn, Statsmodels) · Tableau  
+[![CI](https://github.com/Edwardnam/Walmart-Sales-Forecasting-/actions/workflows/ci.yml/badge.svg)](https://github.com/Edwardnam/Walmart-Sales-Forecasting-/actions/workflows/ci.yml)
 
-**Project Type:** Data Cleaning · Exploratory Data Analysis · Data Visualization  
+**Stack:** Python (pandas, LightGBM, statsmodels) · SQL (DuckDB, BigQuery-compatible) · pytest + GitHub Actions · Tableau · Excel
 
-**Relevant Link: [GitHub Repository](https://github.com/Edwardnam/Walmart-Sales-Forecasting)**
+**What this project does:** turns 6,435 store-weeks of Walmart sales into (1) a SQL KPI layer, (2) a controlled estimate of what each holiday is actually worth, and (3) a backtested 1–4 week store-level forecast with calibrated prediction intervals, all reproducible from one command.
 
-
----
-
-## Table of Contents  
-
-- [Project Background](#project-background)  
-- [Executive Summary](#executive-summary)   
-- [Dataset Schema](#dataset-schema)  
-- [Insights Deep-Dive](#insights-deep-dive)  
-  - [Sales Trends and Growth Rates](#1-sales-trends-and-growth-rates)  
-  - [Store Performance Leaderboard](#2-store-performance-leaderboard)  
-  - [Holiday Impact](#3-holiday-impact)  
-  - [Seasonality by Month and Year](#4-seasonality-by-month-and-year)  
-  - [Correlation & Macroeconomic Drivers](#5-correlation--macroeconomic-drivers)  
-  - [Additional Pivot Table Summaries](#6-additional-pivot-table-summaries)  
-- [Dashboard (Tableau)](#dashboard-tableau)  
-- [Recommendations](#recommendations)  
-- [Clarifying Questions, Assumptions, and Caveats](#clarifying-questions-assumptions-and-caveats)  
-- [About](#about)  
+![Backtest](reports/figures/backtest.png)
 
 ---
 
-## Project Background  
+## Results at a glance
 
-Walmart, one of the largest U.S. retailers, wants to better understand drivers of weekly sales across its stores. This project analyzes **6,445 store-weeks (2010–2012)**, combining macroeconomic indicators such as fuel prices, CPI index, unemployment rates, and holiday flags.  
-
-The objective is to:  
-- Identify patterns in sales across time, stores, and external conditions.  
-- Quantify the impact of holidays, seasonality, and macroeconomics.  
-- Provide actionable insights to help management **improve forecasting and decision-making**.  
-
----
-
-## Executive Summary  
-
-- **Scale & window:** 45 stores, 2010–2012; **6,445** weekly observations after cleaning.  
-- **Topline:** **$584M** total sales; **~$999K** average weekly sales per store.  
-- **Growth pattern:** 2011 up **~3–4%** vs. 2010; 2012 down **~8–10%** vs. 2011 (post-recession normalization).  
-- **Holidays:** Consistent **+7.8%** lift on holiday weeks, peaking in **Nov–Dec**; effect is durable across years.  
-- **Store inequality:** Top 10 stores contribute **35%+** of sales → clear **Tier 1/2/3** segmentation with persistent gaps.  
-- **Macro sensitivity:** Fuel, CPI, unemployment show **weak** relationships with weekly sales (|r| < 0.12).  
-- **So what for leaders:** Lean into **seasonality + holiday programs** and **tiered playbooks**; forecasting should prioritize **calendar features** and **store effects** over macro noise.
+| Question | Answer |
+|---|---|
+| How accurate is the forecast? | **4.5% WAPE** at store-week level, 1–4 weeks ahead, over 52 weeks of rolling-origin backtest (2,340 forecasts). **3.0% WAPE** on the chain total. |
+| Is it better than a simple rule? | **18% lower error** than "same week last year" (5.6%) and **67% lower** than "same as last week" (13.8%). |
+| Can planners trust the ranges? | The 80% prediction interval covers **81.8%** of actual outcomes (conformal calibration). |
+| Do holidays matter? | Only Thanksgiving week, strongly: **+37.5%** vs. other November weeks at the same store. The flagged "Christmas" week (Dec 30/31) is **−26%**, because it is the week *after* Christmas. |
+| Did sales fall in 2012? | **No.** On a like-for-like basis (same weeks of the year), 2012 was **+2.5%** vs. 2011. Calendar-year totals look lower only because the data stops in October. |
 
 ---
 
-## Dataset Schema  
+## 1. Business problem
 
-### Dataset Meta  
+Store managers order inventory and schedule labor 1–4 weeks ahead. Under-forecasting means empty shelves on peak weeks; over-forecasting means excess stock and idle labor. The goals:
 
-| Metric | Value |  
-|---|---|  
-| **Rows** | 6,445 (after cleaning) |  
-| **Stores** | 45 |  
-| **Date range** | 2010-02 to 2012-10 (weekly) |  
-| **Target KPI** | `weekly_sales` (USD) |  
+1. Give leadership a correct, reproducible KPI view (growth, store tiers, holiday effects).
+2. Produce store-level forecasts for the next 4 weeks that beat the rules of thumb planners use today, with ranges they can plan safety stock against.
 
-**Table Schema (SQL Extract)**  
-
-| Column             | Data Type  | Description                               |  
-|--------------------|------------|-------------------------------------------|  
-| store              | INT64      | Store ID (1–45)                           |  
-| date               | DATE       | Week start date                           |  
-| weekly_sales       | FLOAT64    | Total weekly sales per store              |  
-| holidays_flag      | STRING     | Holiday indicator (Holiday / No Holiday)  |  
-| temperature        | FLOAT64    | Average weekly temperature (°F)           |  
-| fuel_price         | FLOAT64    | Fuel price per gallon ($)                 |  
-| cpi_index          | FLOAT64    | Consumer Price Index                      |  
-| unemployment_rate  | FLOAT64    | Local unemployment rate (%)               |  
-| year               | INT64      | Year extracted from date                  |  
-| month              | INT64      | Month extracted from date                 |  
+**Data:** [Walmart Dataset (Kaggle)](https://www.kaggle.com/datasets/yasserh/walmart-dataset), 45 stores x 143 weeks (2010-02-05 to 2012-10-26), with holiday flags, temperature, fuel price, CPI and unemployment. See [data/README.md](data/README.md).
 
 ---
 
-## Insights Deep-Dive  
+## 2. KPI layer (SQL)
 
-### 1. Sales Trends and Growth Rates  
+All KPIs live in [`sql/kpis.sql`](sql/kpis.sql) and run on DuckDB (`make kpis`); the SQL is portable to BigQuery or Snowflake.
 
-- Weekly trend shows **predictable seasonal spikes** around the U.S. holiday calendar; troughs cluster in **Feb/Jul**.  
-- **12-week rolling averages** highlight sustained Q4 momentum and short summer volatility.  
-- 2010→2011 growth broad-based; **2012 softness** appears across most stores—normalization rather than shock.  
+| KPI | Value |
+|---|---|
+| Total sales | **$6.74B** across 45 stores |
+| Average sales per store-week | **$1.05M** |
+| Like-for-like growth (39 matched weeks) | 2011: −0.6% · 2012: **+2.5%** |
+| Top 10 stores' share of sales | **39%** |
+| #1 store | Store 20, **$301M** (Store 4: $300M, Store 14: $289M) |
 
-📊 *Charts (Python)*:  
-- ![Weekly Sales Over Time](assets/saleovertime.png)  
-- ![Rolling Average Sales](assets/rolling_avg_sales.png)  
+**Store tiers** (equal thirds by total sales):
 
-**Why this matters:** Demand is **rhythmic and forecastable**. Planning should be anchored to **calendar features** (week-of-year, holiday dummies) and **store effects**, not short-term headlines.
+| Tier | Stores | Total sales range | Avg weekly sales | Share of chain |
+|---|---|---|---|---|
+| Tier 1 | 15 | $194M – $301M | $1.69M | 53.8% |
+| Tier 2 | 15 | $101M – $189M | $0.99M | 31.4% |
+| Tier 3 | 15 | $37M – $91M | $0.47M | 14.8% |
 
----
+Growth is uneven: like-for-like 2012 vs. 2011 ranges from **+14.4% (Store 38)** to **−17.5% (Store 36)**, so store-level targets beat a single chain-wide plan.
 
-### 2. Store Performance Leaderboard  
-
-- **Top store (Store 10)** generated **$271M** total; the lowest tier ranges **$120–$140M**.  
-- Clear **tiering**:  
-  - **Tier 1:** >$200M lifetime — high traffic + strong execution.  
-  - **Tier 2:** $160–$200M — solid base.  
-  - **Tier 3:** <$150M — lagging; likely fixable execution gaps.  
-
-📊 *Chart (Tableau)*:  
-- ![Store Leaderboard](assets/store_leaderboard.png)  
-
-**Why this matters:** A single national playbook **over-serves** some stores and **under-serves** others. **Tier-specific targets** and diagnostics (OOS%, price gaps, labor coverage, floor-set compliance) are required.
+![Tableau Dashboard](assets/dashboard_tableau.png)
 
 ---
 
-### 3. Holiday Impact  
+## 3. What is a holiday actually worth?
 
-- **Average lift = +7.8%** (t-test p < 0.05). Typical week **~$995K** → holiday week **~$1.07M**.  
-- Effect is **repeatable** across years, especially **Nov–Dec**.  
+The common "holiday weeks sell +7.8% more" number compares holiday weeks to *all* other weeks, so it mixes the holiday with the season it falls in. [`holiday.py`](src/walmart_forecast/holiday.py) fits
 
-📊 *Charts (Python + Tableau)*:  
-- ![Holiday Impact Bar](assets/holiday_impact.png)
-- ![Weekly Sales Over Time (Tableau)](assets/weekly_sales_over_time_tableau.png)
+`log(sales) ~ holiday dummies + store fixed effects + year-month fixed effects`
 
-**Why this matters:** Holidays are **reliable profit pools**. Treat them as a **program** (forward buys, labor ramp, staged promos, attach bundles) rather than ad-hoc spikes.
+with standard errors clustered by store, so each holiday is compared with other weeks of the **same month at the same store**.
 
----
+![Holiday effects](reports/figures/holiday_effects.png)
 
-### 4. Seasonality by Month and Year  
+| Holiday week | Lift vs. same month (95% CI) |
+|---|---|
+| Thanksgiving | **+37.5%** (+30.5% to +44.9%) |
+| Labor Day | +6.7% (+4.7% to +8.7%) |
+| Super Bowl | +3.4% (+2.3% to +4.6%) |
+| "Christmas" (week of Dec 30/31) | **−26.2%** (−28.9% to −23.5%) |
 
-- Peak **December** average > **$1.25M**; troughs in **Feb/Jul** near **$950K**.  
-- Heatmap and line views show **repeatable Q4 surges** with mild YoY variation.  
-
-📊 *Charts (Python + Tableau)*:  
-- ![Seasonality](assets/seasonality.png)
-- ![Seasonality by Month (Python)](assets/seasonality_by_month_python.png)
-
-**Why this matters:** Including **month + week-of-year + holiday dummies** will materially reduce **forecast error (MAPE)**, improving inventory and labor placement.
+**So what:** the +7.8% average hides one large effect and one negative one. Holiday staffing and inventory plans should be built around Thanksgiving week and the weeks *before* Christmas; the flagged Christmas week is a post-holiday trough and should be planned lean.
 
 ---
 
-### 5. Correlation & Macroeconomic Drivers  
+## 4. Forecasting
 
-- **Correlation Matrix Findings:**  
-  - Fuel price vs. sales → −0.01 (negligible).  
-  - Unemployment vs. sales → −0.11 (weak negative).  
-  - CPI vs. sales → −0.07 (weak negative).  
-- LOWESS lines show **minimal slopes** → macros **nudge** but don’t **drive** weekly swings.  
+### Approach
+- **Target:** weekly sales per store, 1–4 weeks ahead (direct multi-horizon).
+- **Model:** one global LightGBM model across all 45 stores, trained on log sales.
+- **Features** ([`features.py`](src/walmart_forecast/features.py)): sales lags and rolling stats that end at the forecast origin, same-week-last-year, a re-levelled seasonal-naive signal, week-of-year, holiday type, weeks until the next peak, and macro variables.
+- **No leakage by construction:** every feature for week *t* uses data from *t − horizon* or earlier. Macro variables (CPI, fuel, unemployment, temperature) are lagged too, since their future values are unknown when you forecast. A unit test changes all data after the origin and checks that no feature moves.
+- **Prediction intervals:** conformalized quantile regression. Quantile models for the 10th and 90th percentiles are widened by their miss rate on a held-out calibration window, so the 80% band covers about 80% in practice instead of the 67% the raw quantile models gave.
 
-📊 *Charts (Python)*:  
-- ![Correlation Matrix](assets/correlation_matrix.png)
-- ![Sales vs Unemployment (Python)](assets/sales_unem_python.png)
-- ![Sales vs Fuel (Python)](assets/sales_fuel_python.png)
+### Evaluation
+Rolling-origin backtest: re-train at 13 cutoffs, each forecasting the next 4 weeks, covering the final 52 weeks (Nov 2011 to Oct 2012) so a full holiday season is in the test set.
 
-**Why this matters:** Prioritize **internal levers** (assortment, promos, ops) for weekly planning. Use macro only for **scenario stress-tests** (risk sizing), not as primary steering signals.
+![Model comparison](reports/figures/model_comparison.png)
 
----
+| Model | WAPE (all) | WAPE (Nov–Dec) | Bias |
+|---|---|---|---|
+| Naive (last week) | 13.8% | 21.3% | +5.9% |
+| Seasonal naive (same week last year) | 5.6% | 5.9% | −2.3% |
+| LightGBM (global) | 4.6% | 6.8% | +0.2% |
+| **LightGBM + seasonal naive (average)** | **4.5%** | **5.4%** | −1.0% |
 
-### 6. Additional Pivot Table Summaries  
+WAPE = Σ|actual − forecast| / Σ actual. Full output: [`reports/metrics.json`](reports/metrics.json).
 
-#### a) Sales by Year  
-
-| Year | Total Sales | Avg Weekly Sales | Growth vs Prior Year |  
-|------|-------------|------------------|----------------------|  
-| 2010 | $200M+      | ~$980K           | – |  
-| 2011 | $210M+      | ~$1.01M          | +3–4% |  
-| 2012 | $175M+      | ~$975K           | –8–10% |  
-
-➡ **Observation:** 2011 momentum cooled in 2012—consistent with demand normalization rather than operational issues.
-
-#### b) Average Weekly Sales by Store Tier  
-
-| Store Tier | Definition            | Avg Weekly Sales | Key Insight |  
-|------------|-----------------------|------------------|-------------|  
-| Tier 1     | >$200M lifetime sales | $1.15M           | Protect velocity (availability, attach, queue-busting) |  
-| Tier 2     | $160–$200M           | ~$1.0M           | Lift conversion (endcap discipline, local promos) |  
-| Tier 3     | <$150M                | $0.85–$0.90M     | Turnaround kit (OOS audit, price gaps, floor-set fixes) |
+**What I learned from the errors:**
+- LightGBM is best in normal weeks but **worse than seasonal naive in Nov–Dec**: with only one prior holiday season in the training data, it can't learn holiday peaks well. Averaging it with seasonal naive fixes this (5.4% in Nov–Dec) and is the version I'd ship.
+- Store identity and the 13-week run-rate drive most of the model ([feature importance](reports/figures/feature_importance.png)); macro variables add almost nothing, which matches their weak correlation with sales (|r| ≤ 0.11).
+- Median store WAPE is 4.3%; the hardest store (35) is 7.3%, a candidate for a store-specific review.
 
 ---
 
-## Dashboard (Tableau)  
+## 5. Recommendations
 
-The Tableau dashboard consolidates KPIs and visuals:  
-
-- **Filters**: Date Range, Holiday Flag  
-- **KPI Cards**: Total Sales ($584M), Avg Sales ($999K), Holiday Impact (+7.8%)  
-- **Charts**:  
-  - Weekly Sales Over Time (line)  
-  - Store Performance Leaderboard (bar)  
-  - Sales vs Unemployment (scatter + trend)  
-  - Seasonality by Month-Year (heatmap)  
-  - Sales vs Fuel Prices (scatter)  
-
-📊 *Screenshot (Tableau)*:  
-- ![Tableau Dashboard](assets/dashboard_tableau.png)
+1. **Plan around Thanksgiving week, not "holidays".** It is the only large positive holiday effect (+37.5%). Pull inventory and labor forward for it, and plan the post-Christmas week lean.
+2. **Replace "same week last year" with the ensemble forecast.** It cuts store-week error by ~18% overall and ~8% in Nov–Dec. Use the 80% interval's upper bound for safety stock on A-items.
+3. **Manage stores by tier and by trend.** Tier 1 is 54% of sales; within each tier, growth varies by over 30 points. Review the fastest-declining stores (36, 14, 21) first.
+4. **Don't steer weekly operations by macro data.** Fuel, CPI and unemployment barely move weekly sales; keep them for scenario planning.
+5. **Get better holiday data.** Only two holiday seasons exist here. Adding store metadata (size, format, region) and promotion calendars is the highest-value next step for accuracy.
 
 ---
 
-## Recommendations  
+## 6. Reproduce it
 
-1. **Holiday Optimization**  
-   - **Why it matters:** Holidays reliably add **+7.8%**; most upside is operational (stock, labor, attach) rather than discounting.  
-   - **Do this:** Pull Q4 POs forward **2–4 weeks**; aim **>98%** in-stock on A-SKUs. Run **staged promos** (warm-up → event → last-mile). Pre-build endcaps; push **giftable bundles** to lift basket size.
+```bash
+pip install -e ".[dev]"
+make data        # downloads Walmart.csv with the Kaggle CLI (or place it in data/ manually)
+make kpis        # SQL KPIs -> reports/kpi_*.csv
+walmart-forecast holiday   # holiday lift regression -> reports/holiday_lift.csv
+make backtest    # 13-fold backtest -> reports/metrics.json, figures   (~20s on a laptop)
+make test        # unit tests, including the leakage test
+```
 
-2. **Tier-Based Benchmarking**  
-   - **Why it matters:** Top stores drive **35%+** of revenue; Tier 3 gaps are often fixable.  
-   - **Do this:**  
-     - **Tier 1:** Protect velocity—labor guardrails, fast checkout, attach targets.  
-     - **Tier 2:** Improve conversion—floor-set discipline, localized promos, ticket boosters.  
-     - **Tier 3:** Run a **turnaround kit** (OOS audit, price gap check, floor-set correction) and track lift.
-
-3. **Forecasting Models**  
-   - **Why it matters:** Seasonality + holidays explain most variance; modeling them reduces **stockouts/overstock**.  
-   - **Do this:** Use **Prophet/ARIMA** with **yearly seasonality + holiday dummies + store fixed effects + week-of-year + lags**. Retrain monthly; re-forecast weekly in Q4. Publish **MAPE by store** to guide ops focus.
-
-4. **Pricing & Promo Hygiene**  
-   - **Why it matters:** Q4 traffic is naturally high; blanket markdowns risk **trading margin for non-incremental units**.  
-   - **Do this:** Use **price fences** (bundles, membership, time-boxed offers). A/B test price bands in low-season months; lock **holiday pricing** ahead of peak.
-
-5. **Last-Mile & CRM Alignment**  
-   - **Why it matters:** Late-season conversion hinges on **convenience** and **message timing**.  
-   - **Do this:** Shift creative by phase (discovery → urgency → convenience/BOPIS). Coordinate store pickup capacity and SLA; monitor **BOPIS share** and conversion.
-
----
-
-## Clarifying Questions, Assumptions, and Caveats  
-
-- Store metadata (region, size, format) is missing, limiting deeper segmentation and explaining tier gaps.  
-- `holidays_flag` is binary; splitting by **holiday type** would improve attribution (e.g., Black Friday vs. Christmas).  
-- Data ends in Oct 2012 → conclusions focus on **in-sample patterns**; external validity should be re-checked with new data.  
+```
+├── src/walmart_forecast/
+│   ├── data.py        # load + validate (duplicates, gaps, unbalanced panel)
+│   ├── features.py    # leakage-safe lag/rolling/calendar features
+│   ├── models.py      # baselines + LightGBM with conformal intervals
+│   ├── backtest.py    # rolling-origin evaluation + metrics summary
+│   ├── holiday.py     # fixed-effects holiday lift
+│   ├── kpis.py        # runs sql/kpis.sql on DuckDB
+│   └── cli.py
+├── sql/kpis.sql
+├── tests/             # pytest suite, runs in CI on every push
+├── reports/           # generated metrics, predictions and figures
+└── assets/            # original EDA charts and Tableau dashboard
+```
 
 ---
 
-## About  
+## Corrections to the earlier version of this report
 
-This project demonstrates a **full-stack data workflow**:  
+Rebuilding the analysis as code surfaced errors in the first write-up, corrected above:
 
-- **Excel** → Cleaning, pivot tables, preliminary metrics  
-- **SQL (BigQuery)** → Aggregations, schema extraction, validation  
-- **Python** → Time series, correlation, significance testing, visualizations  
-- **Tableau** → Final dashboard for stakeholders  
+| Earlier claim | Corrected |
+|---|---|
+| $584M total sales, 6,445 rows | **$6.74B**, 6,435 rows |
+| Avg weekly sales ~$999K | **$1.05M** |
+| Store 10 is #1 at $271M | **Store 20 is #1 at $301M**; Store 10 is #6 |
+| 2012 down 8–10% vs 2011 | Artifact of a partial year. Like-for-like **+2.5%** |
+| Holiday lift +7.8% across holidays | +7.8% is the raw average, driven mostly by Thanksgiving (+37.5%); the Christmas-flagged week is down 26% |
 
-For more projects and my data journey, visit my **[LinkedIn](https://www.linkedin.com/in/nam-ngo-b48780206/)**.  
+## Caveats
+- Only ~2.7 years of history, so only one holiday season (2011) is out of sample.
+- No store attributes (size, format, region) or promotion data are available.
+- The Kaggle dataset's Christmas flag marks the week ending Dec 30/31, not the peak week.
+
+## Earlier EDA charts
+The original Python and Tableau EDA charts are kept in [`assets/`](assets/) (seasonality heatmap, rolling averages, correlation matrix, macro scatter plots).
+
+---
+
+For more of my projects, see my **[LinkedIn](https://www.linkedin.com/in/nam-ngo-b48780206/)**.
